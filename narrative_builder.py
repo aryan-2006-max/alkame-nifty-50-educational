@@ -1,7 +1,10 @@
 import logging
-from typing import Dict, List, Optional
+from typing import List, Optional, TYPE_CHECKING
 from dataclasses import dataclass
-from predictor import MultiHorizonSignal, PredictionSignal
+from predictor import MultiHorizonSignal
+
+if TYPE_CHECKING:
+    from position_planner import PositionPlan
 
 logger = logging.getLogger(__name__)
 
@@ -21,29 +24,34 @@ class NarrativeBuilder:
         pass
 
     def build_stock_narrative(
-        self, 
-        multi_signal: MultiHorizonSignal, 
-        level_outcomes: Optional[List[PriceLevelOutcome]] = None
+        self,
+        multi_signal: MultiHorizonSignal,
+        level_outcomes: Optional[List[PriceLevelOutcome]] = None,
+        position_plan: Optional["PositionPlan"] = None,
     ) -> str:
         """
-        Builds a multi-paragraph English narrative summarizing the 
-        MultiHorizonSignal and the expected price level interactions.
+        Builds a multi-paragraph English narrative summarizing the
+        MultiHorizonSignal, expected price level interactions, and optional
+        portfolio/position-sizing plan (simulation only).
         """
         try:
             symbol = multi_signal.symbol
             primary_action = multi_signal.primary_action
             primary_horizon = multi_signal.primary_horizon
-            
+
             # --- Paragraph 1: Executive Summary ---
             if primary_action == "HOLD":
                 summary = f"For {symbol}, the current consensus is a cautious HOLD."
             elif primary_action == "BUY":
-                summary = f"For {symbol}, the quantitative models are flashing a BUY signal."
+                summary = f"For {symbol}, the quantitative models indicate a BUY opportunity."
             else:
-                summary = f"For {symbol}, the system is issuing a SELL warning."
-                
+                summary = (
+                    f"For {symbol}, the system is issuing a bearish SELL warning "
+                    "(exit or trim existing long holdings; if holding 0 shares in a cash account, stay flat and avoid new long entries)."
+                )
+
             summary += f" This is primarily driven by the {primary_horizon} outlook."
-            
+
             # --- Paragraph 2: Horizon Breakdown ---
             horizon_parts = []
             for h, sig in multi_signal.signals.items():
@@ -52,35 +60,57 @@ class NarrativeBuilder:
                     horizon_parts.append(f"The {h} signal is suppressed ({reason_msg}).")
                 else:
                     if sig.calibrated_confidence is not None:
-                        horizon_parts.append(f"Over {h}, models lean {sig.model_predicted_class} with calibrated probability {sig.calibrated_confidence*100:.1f}%.")
+                        horizon_parts.append(
+                            f"Over {h}, models lean {sig.model_predicted_class} with calibrated probability "
+                            f"{sig.calibrated_confidence*100:.1f}%."
+                        )
                     else:
-                        horizon_parts.append(f"Over {h}, models lean {sig.model_predicted_class} with raw model score {sig.raw_confidence*100:.1f}% (calibrated probability: unavailable).")
-            
+                        horizon_parts.append(
+                            f"Over {h}, models lean {sig.model_predicted_class} with raw model score "
+                            f"{sig.raw_confidence:.2f}/1.00 (uncalibrated; calibrated probability: unavailable)."
+                        )
+
             horizon_summary = " ".join(horizon_parts)
-            
+
             # --- Paragraph 3: Price Levels (Phase 7 Outcomes) ---
             level_parts = []
             if level_outcomes:
                 for outcome in level_outcomes:
                     if outcome.predicted_level != "NONE":
-                        level_parts.append(f"In the {outcome.horizon} window, price is most likely to test {outcome.predicted_level} first (Model score: {outcome.confidence*100:.1f}%).")
-            
+                        level_parts.append(
+                            f"In the {outcome.horizon} window, price is most likely to test {outcome.predicted_level} "
+                            f"first (raw model score: {outcome.confidence:.2f}/1.00, uncalibrated)."
+                        )
+
             level_summary = " ".join(level_parts) if level_parts else "No significant price level tests are immediately projected."
-            
-            # --- Paragraph 4: Event Context ---
+
+            # --- Paragraph 4: Optional Portfolio / Position Plan Context ---
+            plan_summary = ""
+            if position_plan is not None:
+                stop_txt = f"₹{position_plan.stop_price:,.2f}" if position_plan.stop_price is not None else "N/A"
+                intent_txt = f" [{position_plan.position_intent}]" if position_plan.position_intent else ""
+                plan_summary = (
+                    f"Position planning simulation{intent_txt}: effective action {position_plan.action}, "
+                    f"planned capital ₹{position_plan.planned_capital:,.2f} (max cap ₹{position_plan.max_allowed_inr:,.2f}), "
+                    f"stop-loss {stop_txt}, max portfolio risk {position_plan.risk_pct:.2f}%."
+                )
+                if position_plan.intent_notice:
+                    plan_summary += f" {position_plan.intent_notice}"
+                plan_summary += " Simulation/planning guidance only — human confirmation required."
+
+            # --- Paragraph 5: Event Context ---
             primary_sig = multi_signal.signals.get(primary_horizon)
-            event_summary = ""
             if primary_sig and primary_sig.contributing_events:
                 event_summary = "Key driving events include: " + "; ".join(
                     [e.headline_or_label for e in primary_sig.contributing_events[:3]]
                 ) + "."
             else:
                 event_summary = "No major macro or corporate events are currently overriding the technical setup."
-            
+
             # Assemble full narrative
-            paragraphs = [summary, horizon_summary, level_summary, event_summary]
+            paragraphs = [summary, horizon_summary, level_summary, plan_summary, event_summary]
             return "\n\n".join(p for p in paragraphs if p)
-            
+
         except Exception as e:
             logger.error(f"Failed to build narrative for {multi_signal.symbol}: {e}")
             return f"Error generating narrative for {multi_signal.symbol}. Please rely on raw signal data."

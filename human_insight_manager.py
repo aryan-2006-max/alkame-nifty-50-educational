@@ -11,7 +11,7 @@ from typing import List, Optional
 
 # 3. Local imports
 from config import DB_PATH, ensure_directories, configure_logging
-from predictor import PredictionSignal
+from predictor import PredictionSignal, VALID_ACTIONS, classify_position_intent
 from health_monitor import registry as health_registry
 
 # 4. Logger setup
@@ -182,8 +182,23 @@ class HumanInsightManager:
     # -----------------------------------------------------------------
     def record_override(self, symbol: str, original_action: str, overridden_action: str, reason: str,
                          created_by: str = DEFAULT_CREATED_BY) -> Optional[int]:
-        if not reason or not reason.strip():
-            logger.error(f"Refusing to record override for {symbol} without a reason — reason is mandatory.")
+        clean_symbol = (symbol or "").strip().upper()
+        clean_orig = (original_action or "").strip().upper()
+        clean_override = (overridden_action or "").strip().upper()
+        clean_reason = (reason or "").strip()
+        clean_actor = (created_by or DEFAULT_CREATED_BY).strip() or DEFAULT_CREATED_BY
+
+        if not clean_symbol:
+            logger.error("Refusing to record override without a valid symbol.")
+            return None
+        if clean_orig not in VALID_ACTIONS or clean_override not in VALID_ACTIONS:
+            logger.error(
+                f"Refusing invalid override action transition for {clean_symbol}: "
+                f"{original_action!r} -> {overridden_action!r}."
+            )
+            return None
+        if not clean_reason:
+            logger.error(f"Refusing to record override for {clean_symbol} without a reason — reason is mandatory.")
             return None
         conn = None
         try:
@@ -192,18 +207,18 @@ class HumanInsightManager:
             cursor.execute(
                 "INSERT INTO human_overrides (symbol, timestamp, original_action, overridden_action, reason, created_by) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (symbol, datetime.now().isoformat(), original_action, overridden_action, reason, created_by),
+                (clean_symbol, datetime.now().isoformat(), clean_orig, clean_override, clean_reason, clean_actor),
             )
             conn.commit()
             override_id = cursor.lastrowid
             logger.info(
-                f"Recorded override #{override_id} for {symbol}: {original_action} -> {overridden_action} "
-                f"(reason: {reason[:60]})"
+                f"Recorded override #{override_id} for {clean_symbol}: {clean_orig} -> {clean_override} "
+                f"(reason: {clean_reason[:60]})"
             )
-            health_registry.report("human_insight_manager", ok=True, detail=f"Recorded override for {symbol}")
+            health_registry.report("human_insight_manager", ok=True, detail=f"Recorded override for {clean_symbol}")
             return override_id
         except Exception as e:
-            logger.error(f"Failed recording override for {symbol}: {e}")
+            logger.error(f"Failed recording override for {clean_symbol}: {e}")
             health_registry.report("human_insight_manager", ok=False, detail="Failed recording override", error=str(e))
             return None
         finally:
@@ -245,29 +260,60 @@ class HumanInsightManager:
         Records the override for audit purposes AND returns a new
         PredictionSignal reflecting the human's final call — the model's
         original output is preserved in reasoning, never silently erased.
+        Raises ValueError if validation or DB persistence fails so the
+        caller never receives an unrecorded in-memory override.
         """
-        override_id = self.record_override(signal.symbol, signal.action, overridden_action, reason, created_by)
+        if signal is None:
+            raise ValueError("Cannot apply override to a None signal.")
+
+        clean_override = (overridden_action or "").strip().upper()
+        clean_reason = (reason or "").strip()
+        clean_actor = (created_by or DEFAULT_CREATED_BY).strip() or DEFAULT_CREATED_BY
+
+        if clean_override not in VALID_ACTIONS:
+            raise ValueError(
+                f"Invalid override action '{overridden_action}'. Expected one of {VALID_ACTIONS}."
+            )
+        if not clean_reason:
+            raise ValueError(
+                f"Failed to record override for {signal.symbol}: reason is mandatory and must not be blank."
+            )
+
+        override_id = self.record_override(
+            signal.symbol, signal.action, clean_override, clean_reason, clean_actor
+        )
         if override_id is None:
-            raise ValueError(f"Failed to record override for {signal.symbol}: reason is mandatory and database record must succeed.")
+            raise ValueError(
+                f"Failed to record override for {signal.symbol}: reason is mandatory and database record must succeed."
+            )
 
         new_reasoning = list(signal.reasoning) + [
-            f"HUMAN OVERRIDE by {created_by}: changed action from {signal.action} to {overridden_action}. "
-            f"Reason: {reason}"
+            f"HUMAN OVERRIDE #{override_id} by {clean_actor}: changed action from {signal.action} to {clean_override}. "
+            f"Reason: {clean_reason}"
         ]
+        _, new_intent, new_intent_summary = classify_position_intent(
+            action=clean_override,
+            model_predicted_class=signal.model_predicted_class,
+            current_position_inr=None,
+            allow_short=False,
+        )
         return PredictionSignal(
-            symbol=signal.symbol, timestamp=signal.timestamp, horizon=signal.horizon, action=overridden_action,
-            model_predicted_class=signal.model_predicted_class, 
+            symbol=signal.symbol, timestamp=signal.timestamp, horizon=signal.horizon, action=clean_override,
+            model_predicted_class=signal.model_predicted_class,
             model_version=signal.model_version, feature_version=signal.feature_version,
             raw_confidence=signal.raw_confidence,
             risk_adjusted_confidence=signal.risk_adjusted_confidence,
             calibrated_confidence=signal.calibrated_confidence, agreement_fraction=signal.agreement_fraction,
             downside_summary=signal.downside_summary, upside_summary=signal.upside_summary,
-            reasoning=new_reasoning, contributing_events=signal.contributing_events,
+            reasoning=new_reasoning, contributing_events=list(signal.contributing_events),
             global_risk_level=signal.global_risk_level, risk_toggle_enabled=signal.risk_toggle_enabled,
             is_safe_to_trade_live=signal.is_safe_to_trade_live, data_stale=signal.data_stale,
-            suppressed=signal.suppressed, suppression_reasons=signal.suppression_reasons,
+            suppressed=signal.suppressed, suppression_reasons=list(signal.suppression_reasons),
             target_price=signal.target_price, stop_loss=signal.stop_loss,
             peak_potential_price=signal.peak_potential_price,
+            directional_bias=getattr(signal, "directional_bias", signal.model_predicted_class),
+            position_intent=new_intent,
+            position_intent_summary=new_intent_summary,
         )
 
     # -----------------------------------------------------------------
@@ -419,5 +465,4 @@ if __name__ == "__main__":
         print(f"STATUS: FAIL — {e}")
     finally:
         if test_db_path.exists():
-            os.remove(test_db_path)  
-    
+            os.remove(test_db_path)  # leave no test artifacts behind

@@ -3,8 +3,9 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from config import configure_logging
+from config import configure_logging, NIFTY50_SYMBOLS
 from backend.routers import signals, history, overrides
+from backend.schemas import SymbolsResponse
 
 configure_logging(log_filename="backend_api.log")
 logger = logging.getLogger(__name__)
@@ -24,7 +25,12 @@ app = FastAPI(
 # allow_origins to your actual frontend's domain — see Part 7.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -33,6 +39,12 @@ app.add_middleware(
 app.include_router(signals.router)
 app.include_router(history.router)
 app.include_router(overrides.router)
+
+
+@app.get("/symbols", response_model=SymbolsResponse)
+def list_symbols():
+    """Return the tracked NIFTY 50 symbol list for frontend selection."""
+    return SymbolsResponse(symbols=NIFTY50_SYMBOLS)
 
 
 @app.get("/health")

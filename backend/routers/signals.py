@@ -75,8 +75,12 @@ def get_signal(
     return SignalResponse(
         symbol=signal.symbol,
         timestamp=signal.timestamp,
+        horizon=signal.horizon,
         action=signal.action,
         model_predicted_class=signal.model_predicted_class,
+        directional_bias=getattr(signal, "directional_bias", signal.model_predicted_class),
+        position_intent=getattr(signal, "position_intent", "HOLD_OR_WAIT"),
+        position_intent_summary=getattr(signal, "position_intent_summary", ""),
         raw_confidence=signal.raw_confidence,
         risk_adjusted_confidence=signal.risk_adjusted_confidence,
         calibrated_confidence=signal.calibrated_confidence,
@@ -100,4 +104,7 @@ def get_signal(
         data_stale=signal.data_stale,
         suppressed=signal.suppressed,
         suppression_reasons=signal.suppression_reasons,
+        target_price=signal.target_price,
+        stop_loss=signal.stop_loss,
+        peak_potential_price=signal.peak_potential_price,
     )

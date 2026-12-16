@@ -1,4 +1,6 @@
-const API_BASE_URL = (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_API_BASE_URL) || "http://127.0.0.1:8000";
+const API_BASE_URL =
+  (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_API_BASE_URL) ||
+  "http://127.0.0.1:8000";
 
 async function handleResponse(response) {
   if (!response.ok) {
@@ -8,8 +10,27 @@ async function handleResponse(response) {
   return response.json();
 }
 
+export async function fetchSymbols() {
+  const response = await fetch(`${API_BASE_URL}/symbols`);
+  return handleResponse(response);
+}
+
 export async function fetchSignal(symbol) {
   const response = await fetch(`${API_BASE_URL}/signal/${encodeURIComponent(symbol)}`);
+  return handleResponse(response);
+}
+
+export async function fetchHistory(symbol, limit = 10) {
+  const response = await fetch(
+    `${API_BASE_URL}/history/${encodeURIComponent(symbol)}?limit=${encodeURIComponent(limit)}`
+  );
+  return handleResponse(response);
+}
+
+export async function fetchOverrides(symbol, limit = 10) {
+  const response = await fetch(
+    `${API_BASE_URL}/override/${encodeURIComponent(symbol)}?limit=${encodeURIComponent(limit)}`
+  );
   return handleResponse(response);
 }
 

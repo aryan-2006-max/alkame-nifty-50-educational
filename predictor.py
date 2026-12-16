@@ -26,8 +26,80 @@ logger = logging.getLogger(__name__)
 ACTION_BUY = "BUY"
 ACTION_SELL = "SELL"
 ACTION_HOLD = "HOLD"
+VALID_ACTIONS = (ACTION_BUY, ACTION_SELL, ACTION_HOLD)
 
 CLASS_TO_ACTION = {"UP": ACTION_BUY, "DOWN": ACTION_SELL, "FLAT": ACTION_HOLD}
+
+
+def classify_position_intent(
+    action: str,
+    model_predicted_class: str = "FLAT",
+    current_position_inr: Optional[float] = None,
+    allow_short: bool = False,
+) -> tuple[str, str, str]:
+    """
+    Disambiguates directional signal action vs account-level position intent.
+
+    Returns `(effective_account_action, position_intent, position_intent_summary)`:
+    - In a cash-equity account (`allow_short=False`), a `SELL` signal means
+      "exit or reduce an existing long holding" when `current_position_inr > 0`,
+      and "stay flat / avoid new long entry" (`HOLD`) when `current_position_inr == 0`
+      — never implying selling unheld inventory or unpermitted shorting.
+    - When `current_position_inr` is `None` (symbol-level signal before portfolio
+      context), `SELL` carries explicit conditional intent so downstream UIs/planners
+      never treat it as an unconditional short sell.
+    """
+    normalized_action = (action or ACTION_HOLD).strip().upper()
+    if normalized_action == ACTION_BUY:
+        if current_position_inr is not None and current_position_inr > 0:
+            return (
+                ACTION_BUY,
+                "ADD_TO_LONG",
+                f"Bullish BUY signal with existing ₹{current_position_inr:,.2f} holding: consider adding within position cap.",
+            )
+        return (
+            ACTION_BUY,
+            "OPEN_LONG",
+            "Bullish BUY signal: consider opening a long position within portfolio risk limits.",
+        )
+
+    if normalized_action == ACTION_SELL:
+        if current_position_inr is None:
+            return (
+                ACTION_SELL,
+                "EXIT_LONG_OR_AVOID_ENTRY",
+                "Bearish SELL signal (model lean DOWN): exit or trim existing long holdings; "
+                "if holding 0 shares in a cash-only account, stay flat and avoid new long entries.",
+            )
+        if current_position_inr > 0:
+            return (
+                ACTION_SELL,
+                "EXIT_OR_REDUCE_LONG",
+                f"Bearish SELL signal with ₹{current_position_inr:,.2f} long holding: reduce or exit existing long exposure.",
+            )
+        if allow_short:
+            return (
+                ACTION_SELL,
+                "OPEN_SHORT",
+                "Bearish SELL signal with 0 holding and shorting explicitly enabled: tactical short entry permitted.",
+            )
+        return (
+            ACTION_HOLD,
+            "AVOID_ENTRY_NO_HOLDING",
+            "Model leans DOWN (SELL), but current holding is ₹0.00 and short selling is disabled — "
+            "effective account action is HOLD (stay flat; cannot sell unheld inventory).",
+        )
+
+    lean_note = (
+        f" (raw model lean: {model_predicted_class})"
+        if model_predicted_class in ("UP", "DOWN")
+        else ""
+    )
+    return (
+        ACTION_HOLD,
+        "HOLD_OR_WAIT",
+        f"HOLD signal{lean_note}: stay patient and avoid new directional exposure.",
+    )
 
 
 @dataclass
@@ -56,6 +128,9 @@ class PredictionSignal:
     target_price: Optional[float] = None
     stop_loss: Optional[float] = None
     peak_potential_price: Optional[float] = None
+    directional_bias: str = "FLAT"
+    position_intent: str = "HOLD_OR_WAIT"
+    position_intent_summary: str = ""
 
 
 @dataclass
@@ -117,7 +192,8 @@ class Predictor:
             # 1. Direct Model Lean & Horizon context
             if model_class == "DOWN":
                 parts.append(
-                    f"Quantitative ensemble models detect clear downward pressure for {symbol} across the {horizon} horizon, indicating favorable risk-reward for short positioning or capital preservation."
+                    f"Quantitative ensemble models detect clear downward pressure for {symbol} across the {horizon} horizon, "
+                    "favoring capital preservation (exiting/trimming longs or avoiding new long entries)."
                 )
             elif model_class == "UP":
                 parts.append(
@@ -204,7 +280,7 @@ class Predictor:
                     )
                 else:
                     parts.append(
-                        f"Short-side tactical cover target is projected at ₹{target_price:,.2f}."
+                        f"Downside reference target is projected at ₹{target_price:,.2f} (relevant for long-exit planning or tactical hedging)."
                     )
 
             # 3. Technical Strength
@@ -443,11 +519,17 @@ class Predictor:
 
             reasoning = [
                 f"Ensemble model lean: {ensemble_pred.predicted_class} "
-                f"(raw model score {ensemble_pred.confidence:.2f}, model agreement {ensemble_pred.agreement_fraction:.0%}).",
+                f"(raw model score {ensemble_pred.confidence:.2f} [uncalibrated], model agreement {ensemble_pred.agreement_fraction:.0%}).",
                 f"Global risk level: {risk_reading.risk_level}"
                 + (f" — toggle ENABLED, confidence multiplier {risk_multiplier:.2f}x applied."
                    if self.global_risk_monitor.get_toggle_state().enabled else " — toggle OFF, no adjustment applied."),
             ]
+            _, pos_intent, pos_intent_summary = classify_position_intent(
+                action=final_action,
+                model_predicted_class=ensemble_pred.predicted_class,
+                current_position_inr=None,
+                allow_short=False,
+            )
             if contributing_events:
                 reasoning.append(
                     f"{len(contributing_events)} event(s) tagged as affecting this stock: "
@@ -470,7 +552,10 @@ class Predictor:
                 risk_toggle_enabled=self.global_risk_monitor.get_toggle_state().enabled,
                 is_safe_to_trade_live=gate.safe_to_treat_as_live_edge, data_stale=False,
                 suppressed=bool(suppression_reasons), suppression_reasons=suppression_reasons,
-                target_price=target_price, stop_loss=stop_loss, peak_potential_price=peak_potential_price
+                target_price=target_price, stop_loss=stop_loss, peak_potential_price=peak_potential_price,
+                directional_bias=ensemble_pred.predicted_class,
+                position_intent=pos_intent,
+                position_intent_summary=pos_intent_summary,
             )
             health_registry.report("predictor", ok=True)
             return sig

@@ -1,6 +1,6 @@
 import logging
 import pandas as pd
-from typing import List
+from typing import List, Optional
 from dataclasses import dataclass
 from config import NIFTY50_SYMBOLS, HORIZON_INTRADAY, to_yfinance_ticker
 from data_fetcher import DataFetcher
@@ -19,11 +19,15 @@ class ScalpSetup:
     confidence: float
     risk_reward_ratio: float
     reasoning: List[str]
+    ranking_score: float = 0.0
+    calibrated_probability: Optional[float] = None
+    is_calibrated: bool = False
 
 class ScalpingEngine:
     """
-    Dedicated engine for identifying high-probability intraday scalping 
-    opportunities using ATR-based risk management.
+    Dedicated engine for identifying experimental ATR-based intraday scalping
+    setups. Ranking scores are composite uncalibrated conviction metrics, never
+    historical win probabilities unless `is_calibrated` is True.
     """
     def __init__(self, predictor: Predictor, data_fetcher: DataFetcher, feature_engineer: FeatureEngineer):
         self.predictor = predictor
@@ -90,9 +94,11 @@ class ScalpingEngine:
                     rr_ratio = reward / risk if risk > 0 else 0
                     
                     scalp_reasoning = list(sig.reasoning)
+                    ranking_val = round(score * 100, 1)
+                    cal_prob = sig.calibrated_confidence
                     scalp_reasoning.append(
-                        f"Intraday ranking score: {score * 100:.1f}% (composite conviction value; "
-                        f"calibrated probability: {'unavailable' if sig.calibrated_confidence is None else f'{sig.calibrated_confidence*100:.1f}%'})."
+                        f"Intraday ranking score: {score:.2f} ({ranking_val:.1f} composite index, uncalibrated; "
+                        f"calibrated probability: {'unavailable' if cal_prob is None else f'{cal_prob*100:.1f}%'})."
                     )
 
                     opportunities.append(ScalpSetup(
@@ -101,9 +107,12 @@ class ScalpingEngine:
                         entry_price=round(cmp, 2),
                         target_price=round(target, 2),
                         stop_loss=round(sl, 2),
-                        confidence=round(score * 100, 1),
+                        confidence=ranking_val,
                         risk_reward_ratio=round(rr_ratio, 2),
-                        reasoning=scalp_reasoning
+                        reasoning=scalp_reasoning,
+                        ranking_score=ranking_val,
+                        calibrated_probability=cal_prob,
+                        is_calibrated=(cal_prob is not None),
                     ))
             except Exception as e:
                 logger.error(f"Error finding scalping ops for {symbol}: {e}")

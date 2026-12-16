@@ -209,11 +209,20 @@ def render_dashboard() -> None:
         multi_sig = None
         active_signal = signal
 
-    if f"override_{symbol}" in st.session_state:
-        active_signal = st.session_state[f"override_{symbol}"]
+    override_key = f"override_{symbol}"
+    flash_key = f"override_flash_{symbol}"
+    if override_key in st.session_state:
+        active_signal = st.session_state[override_key]
 
     # --- Signal panel: downside ALWAYS before upside ---
     st.subheader(f"{symbol} — {format_action_label(active_signal.action)}")
+    if override_key in st.session_state:
+        st.warning(
+            f"**Human Override Active**: Effective action is **{active_signal.action}** "
+            f"(model lean: {active_signal.model_predicted_class})."
+        )
+    if getattr(active_signal, "position_intent_summary", ""):
+        st.caption(f"Position Intent ({active_signal.position_intent}): {active_signal.position_intent_summary}")
     st.caption(format_confidence_display(active_signal))
 
     col_sig1, col_sig2, col_sig3 = st.columns(3)
@@ -229,7 +238,17 @@ def render_dashboard() -> None:
         st.metric("Risk Threshold / Stop Loss", stop_txt, delta=stop_delta, delta_color="inverse")
 
     if active_signal.suppressed:
-        st.info(f"**Safety Gate Active**: The raw AI model leans **{active_signal.model_predicted_class}** (confidence: {active_signal.raw_confidence:.1%}), but the final recommendation is held at **HOLD** because runtime safety checks (backtest alpha edge or historical calibration) must be proven before risking capital.")
+        cal_text = (
+            f"{active_signal.calibrated_confidence:.1%}"
+            if active_signal.calibrated_confidence is not None
+            else "unavailable"
+        )
+        st.info(
+            f"**Safety Gate Active**: The raw AI model leans **{active_signal.model_predicted_class}** "
+            f"(raw uncalibrated model score: {active_signal.raw_confidence:.2f}; calibrated probability: {cal_text}), "
+            "but the final recommendation is held at **HOLD** because runtime safety checks "
+            "(backtest alpha edge or historical calibration) must be proven before risking capital."
+        )
         if active_signal.suppression_reasons:
             with st.expander("Why was this held? (Safety Gate Details)", expanded=True):
                 for reason in active_signal.suppression_reasons:
@@ -256,7 +275,8 @@ def render_dashboard() -> None:
                 "Model Lean": lean_badge,
                 "Expected Target": f"{target_str}{expected_change}",
                 "Risk Threshold / Stop": stop_str,
-                "Raw Model Score": f"{h_sig.raw_confidence:.0%}",
+                "Raw Model Score (Uncalibrated)": f"{h_sig.raw_confidence:.2f}",
+                "Calibrated Probability": f"{h_sig.calibrated_confidence:.0%}" if h_sig.calibrated_confidence is not None else "Unavailable",
                 "Safety Gate": "Safe to Trade" if h_sig.is_safe_to_trade_live and not h_sig.suppressed else "Held (Educational)",
             })
             
@@ -293,20 +313,37 @@ def render_dashboard() -> None:
             for n in notes:
                 st.caption(f"- {n.timestamp[:16]}: {n.note_text}")
     with col2:
+        if flash_key in st.session_state:
+            st.success(st.session_state.pop(flash_key))
         default_idx = OVERRIDE_ACTIONS.index(active_signal.action) if active_signal.action in OVERRIDE_ACTIONS else 2
-        override_action = st.selectbox("Override action", OVERRIDE_ACTIONS, index=default_idx)
-        override_reason = st.text_input("Reason for override (required)")
-        if st.button("Apply override"):
+        override_action = st.selectbox(
+            "Override action", OVERRIDE_ACTIONS, index=default_idx, key=f"override_action_{symbol}"
+        )
+        override_reason = st.text_input(
+            "Reason for override (required)", key=f"override_reason_{symbol}"
+        )
+        if st.button("Apply override", key=f"apply_override_{symbol}"):
             if not override_reason.strip():
                 st.error("A reason is required to record an override.")
             else:
                 try:
-                    overridden = human_insight_manager.apply_override_to_signal(active_signal, override_action, override_reason)
-                    st.session_state[f"override_{symbol}"] = overridden
-                    st.success(f"Override recorded: {active_signal.action} -> {override_action}")
+                    prev_action = active_signal.action
+                    overridden = human_insight_manager.apply_override_to_signal(
+                        active_signal, override_action, override_reason
+                    )
+                    st.session_state[override_key] = overridden
+                    st.session_state[flash_key] = f"Override recorded: {prev_action} -> {override_action}"
                     st.rerun()
                 except Exception as ex:
                     st.error(f"Failed to record override: {ex}")
+        if override_key in st.session_state and st.button("Clear session override", key=f"clear_override_{symbol}"):
+            st.session_state.pop(override_key, None)
+            st.rerun()
+        recent_overrides = human_insight_manager.get_overrides(symbol, limit=5)
+        if recent_overrides:
+            st.caption("Recent overrides:")
+            for ov in recent_overrides:
+                st.caption(f"- {ov.timestamp[:16]}: {ov.original_action} -> {ov.overridden_action} ({ov.reason})")
 
     st.divider()
 

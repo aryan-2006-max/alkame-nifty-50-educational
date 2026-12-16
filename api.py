@@ -92,10 +92,11 @@ def translate_health_message(component: str, status: str) -> str:
     return "Currently offline or unresponsive, checking connections."
 
 def humanize_reasoning(reasons: list) -> list:
+    import re
     humanized = []
     for r in reasons:
         if r.startswith("Ensemble model lean:"):
-            # e.g. "Ensemble model lean: DOWN (raw confidence 0.47, model agreement 33%)."
+            # e.g. "Ensemble model lean: DOWN (raw model score 0.47, model agreement 33%)."
             if "DOWN" in r:
                 humanized.append("The AI models are predicting a downward trend.")
             elif "UP" in r:
@@ -115,7 +116,14 @@ def humanize_reasoning(reasons: list) -> list:
             else:
                 humanized.append("We don't have enough historical proof that this pattern works yet, so we are staying cautious.")
         else:
-            humanized.append(r)
+            # Never leak uncalibrated raw confidence/score numbers as percentages
+            cleaned = re.sub(
+                r"\braw (?:confidence|model score)\s+[0-9]+(?:\.[0-9]+)?%?",
+                "uncalibrated model score",
+                r,
+                flags=re.IGNORECASE,
+            )
+            humanized.append(cleaned)
     return list(dict.fromkeys(humanized)) # remove duplicates
 
 @app.get("/api/health")
@@ -163,7 +171,10 @@ def get_signal(symbol: str):
         if sig.action == "BUY":
             verdict_text = "Strong opportunity identified. Proceed with entry according to your risk parameters."
         elif sig.action == "SELL":
-            verdict_text = "Warning: Downward pressure detected. Consider hedging or reducing exposure."
+            verdict_text = (
+                "Bearish SELL signal: exit or reduce existing long holdings. "
+                "If holding 0 shares in a cash-only account, stay flat and avoid new long entries."
+            )
         else:
             if sig.suppressed:
                 verdict_text = "Holding back: We don't have enough historical proof that this pattern works yet."
@@ -181,12 +192,16 @@ def get_signal(symbol: str):
         all_horizons_data[hor] = {
             "horizon": hor,
             "action": sig.action,
+            "directional_bias": getattr(sig, 'directional_bias', getattr(sig, 'model_predicted_class', 'FLAT')),
+            "position_intent": getattr(sig, 'position_intent', 'HOLD_OR_WAIT'),
+            "position_intent_summary": getattr(sig, 'position_intent_summary', ''),
             "verdict_text": verdict_text,
             "confidence": getattr(sig, 'calibrated_confidence', None),
             "raw_confidence": getattr(sig, 'raw_confidence', 0.0),
             "risk_adjusted_confidence": getattr(sig, 'risk_adjusted_confidence', 0.0),
             "calibrated_confidence": getattr(sig, 'calibrated_confidence', None),
             "calibration_status": "VALID" if getattr(sig, 'calibrated_confidence', None) is not None else "UNAVAILABLE",
+            "score_type": "CALIBRATED_PROBABILITY" if getattr(sig, 'calibrated_confidence', None) is not None else "UNCALIBRATED_RAW_SCORE",
             "current_price": float(stock_df["Close"].iloc[-1]) if not stock_df.empty else None,
             "target_price": sig.target_price,
             "stop_loss": sig.stop_loss,
@@ -223,7 +238,10 @@ def stream_signal(symbol: str):
             if sig.action == "BUY":
                 verdict_text = "Strong opportunity identified. Proceed with entry according to your risk parameters."
             elif sig.action == "SELL":
-                verdict_text = "Warning: Downward pressure detected. Consider hedging or reducing exposure."
+                verdict_text = (
+                    "Bearish SELL signal: exit or reduce existing long holdings. "
+                    "If holding 0 shares in a cash-only account, stay flat and avoid new long entries."
+                )
             else:
                 if getattr(sig, 'suppressed', False):
                     verdict_text = "Holding back: We don't have enough historical proof that this pattern works yet."
@@ -242,12 +260,16 @@ def stream_signal(symbol: str):
             data = {
                 "horizon": sig.horizon,
                 "action": sig.action,
+                "directional_bias": getattr(sig, 'directional_bias', getattr(sig, 'model_predicted_class', 'FLAT')),
+                "position_intent": getattr(sig, 'position_intent', 'HOLD_OR_WAIT'),
+                "position_intent_summary": getattr(sig, 'position_intent_summary', ''),
                 "verdict_text": verdict_text,
                 "confidence": getattr(sig, 'calibrated_confidence', None),
                 "raw_confidence": getattr(sig, 'raw_confidence', 0.0),
                 "risk_adjusted_confidence": getattr(sig, 'risk_adjusted_confidence', getattr(sig, 'raw_confidence', 0.0)),
                 "calibrated_confidence": getattr(sig, 'calibrated_confidence', None),
                 "calibration_status": "VALID" if getattr(sig, 'calibrated_confidence', None) is not None else "UNAVAILABLE",
+                "score_type": "CALIBRATED_PROBABILITY" if getattr(sig, 'calibrated_confidence', None) is not None else "UNCALIBRATED_RAW_SCORE",
                 "current_price": float(stock_df["Close"].iloc[-1]) if not stock_df.empty else None,
                 "target_price": getattr(sig, 'target_price', None),
                 "stop_loss": getattr(sig, 'stop_loss', None),
@@ -316,14 +338,22 @@ def get_scalping():
     setups = scalping_engine.find_opportunities(limit=5)
     result = []
     for s in setups:
+        ranking = getattr(s, "ranking_score", s.confidence)
+        cal_prob = getattr(s, "calibrated_probability", None)
+        is_cal = getattr(s, "is_calibrated", cal_prob is not None)
         result.append({
             "symbol": s.symbol,
             "action": s.action,
             "entry": s.entry_price,
             "target": s.target_price,
             "stop": s.stop_loss,
-            "confidence": s.confidence,
-            "rr": s.risk_reward_ratio
+            "ranking_score": ranking,
+            "calibrated_probability": cal_prob,
+            "is_calibrated": is_cal,
+            "score_type": "CALIBRATED_PROBABILITY" if is_cal else "UNCALIBRATED_RANKING_SCORE",
+            "confidence": cal_prob,  # Never masquerade raw ranking score as calibrated confidence
+            "rr": s.risk_reward_ratio,
+            "reasoning": s.reasoning,
         })
     return {"setups": result}
 
